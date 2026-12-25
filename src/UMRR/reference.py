@@ -45,6 +45,7 @@ def prepare_reference(
     """
     config.validate()
     directory = Path(base_dir).resolve()
+    config.check_zpe_file(directory)
     seed = Path(seed_xyz)
     if not seed.is_absolute():
         seed = directory / seed

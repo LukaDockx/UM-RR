@@ -17,7 +17,18 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="YAML input file. If omitted, package defaults are used.",
     )
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--prepare-zpe",
+        action="store_true",
+        help="Write path frequency inputs from a saved basin model. Never run Q-Chem.",
+    )
+    mode.add_argument(
+        "--partition-only",
+        action="store_true",
+        help="Compute vibrational partition functions from a saved basin model. Never run Q-Chem.",
+    )
+    mode.add_argument(
         "--check",
         action="store_true",
         help="Validate the YAML settings without running electronic calculations.",
@@ -37,7 +48,15 @@ def main(argv: list[str] | None = None) -> int:
 
     config.validate()
     if args.check:
+        config.check_zpe_file(base_dir)
         print(f"UM-RR configuration is valid: {args.input or 'package defaults'}")
+        return 0
+    if args.partition_only or args.prepare_zpe:
+        from .partition import from_saved_model
+
+        output = from_saved_model(config, base_dir, prepare_zpe=args.prepare_zpe)
+        label = "ZPE frequency job list" if args.prepare_zpe else "vibrational partition functions"
+        print(f"Wrote {label} to {output}")
         return 0
 
     print(

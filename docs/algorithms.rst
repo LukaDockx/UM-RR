@@ -7,6 +7,10 @@ maxima of the torsional potential. Distinct minima have independent normal
 modes and energy curves. Equivalent minima reuse a complete local potential
 through an element- and mass-preserving atom permutation.
 
+This page describes the paper defaults. See `partition functions and path ZPE
+<partition.rst>`_ for the optional corrected Hamiltonian, thermal probabilities
+and corresponding energy budget.
+
 Workflow
 --------
 

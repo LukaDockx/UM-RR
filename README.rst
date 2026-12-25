@@ -121,3 +121,25 @@ License
 -------
 
 MIT; see ``LICENSE``.
+
+Partition functions and transverse zero-point energy
+-----------------------------------------------------
+
+Add the following to the YAML input for a vibrational partition function::
+
+    partition:
+      temperatures_kelvin: [100, 200, 298.15]
+      symmetry_number: 1
+
+For an existing model in ``paths.output_dir``, run
+``UMRR config.yaml --partition-only``. This reads the saved electronic curves
+and writes ``partition_functions.json``. It never runs Q-Chem or samples an
+ensemble. A normal run with this section also writes the partition functions.
+
+The default thermal trace includes each basin's transverse zero-point energy
+and thermal excitations. For a **path-dependent** correction of the rotor
+eigenstates, set ``zpe_correction: qchem`` in the existing ``relaxed_torsion``
+section, or supply a table with ``zpe_correction: file`` and ``zpe_file: zpe.dat``.
+These are opt-in settings. Read `the conventions and input format
+<docs/partition.rst>`_ before running the additional Hessians or applying a
+symmetry divisor.

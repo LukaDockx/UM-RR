@@ -11,6 +11,7 @@ import subprocess
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
+from uuid import uuid4
 
 
 @dataclass(slots=True)
@@ -283,7 +284,13 @@ def _run_one_job(
     if provenance_path.exists():
         provenance_path.unlink()
 
-    command = command_template.format(input=str(input_path), output=str(output_path))
+    # A wrapper can exit successfully without ever writing a file. Never
+    # certify an earlier job's termination marker under a new input hash.
+    destination = output_path
+    if output_path.exists():
+        destination = output_path.with_name(f"{output_path.stem}.{uuid4().hex}.out")
+    initial_hash = file_sha256(input_path)
+    command = command_template.format(input=str(input_path), output=str(destination))
     completed = subprocess.run(
         shlex.split(command),
         cwd=str(input_path.parent),
@@ -293,14 +300,21 @@ def _run_one_job(
     )
     returncode = completed.returncode
     stderr = completed.stderr
-    if returncode == 0 and not qchem_output_has_normal_termination(output_path):
+    if returncode == 0 and not qchem_output_has_normal_termination(destination):
         returncode = 90
         stderr = (
             stderr.rstrip()
             + "\nQ-Chem command returned zero but the output has no normal termination marker."
         ).lstrip()
+    if returncode == 0 and file_sha256(input_path) != initial_hash:
+        returncode = 91
+        stderr += "\nQ-Chem input changed while the job was running."
     if returncode == 0:
+        if destination != output_path:
+            destination.replace(output_path)
         write_qchem_provenance(input_path, output_path)
+    else:
+        output_path = destination
     return QChemJobResult(
         input_path=input_path,
         output_path=output_path,

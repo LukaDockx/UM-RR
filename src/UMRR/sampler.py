@@ -131,6 +131,7 @@ class InitialConditionGenerator:
         config.validate()
         self.config = config
         self.base_dir = (Path.cwd() if base_dir is None else Path(base_dir)).resolve()
+        config.check_zpe_file(self.base_dir)
         self.verbose = verbose
         self.numpy_rng = np.random.default_rng(config.sampling.random_seed)
         self.freq_output_path = self._resolve(config.paths.freq_output)

@@ -6,7 +6,7 @@ configuration angles and temperatures use degrees and kelvin respectively.
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from importlib.resources import files
 from math import isfinite
 from pathlib import Path
@@ -54,6 +54,15 @@ class SamplingConfig:
     max_coordinate_sampling_attempts: int = 100000
     phase_space_method: str = "collective_anharmonic"
     coordinate_system: str = "internal"
+    basin_weighting: str = "rotor"
+
+
+@dataclass(slots=True)
+class PartitionConfig:
+    temperatures_kelvin: list[float] = field(default_factory=list)
+    symmetry_number: int = 1
+    equivalent_basins: list[list[int]] = field(default_factory=list)
+    tail_tolerance: float = 1.0e-6
 
 
 @dataclass(slots=True)
@@ -115,6 +124,8 @@ class RelaxedTorsionConfig:
     minimum_dir: str = "relaxed_torsion_minima"
     write_minimum_inputs: bool = True
     run_minimum_jobs: bool = False
+    zpe_correction: str = "none"
+    zpe_file: str | None = None
 
 
 @dataclass(slots=True)
@@ -155,6 +166,7 @@ class InitialConditionConfig:
     internal_coordinates: InternalCoordinatesConfig = field(
         default_factory=InternalCoordinatesConfig
     )
+    partition: PartitionConfig = field(default_factory=PartitionConfig)
 
     @classmethod
     def default(cls) -> InitialConditionConfig:
@@ -184,6 +196,7 @@ class InitialConditionConfig:
             relaxed_torsion=RelaxedTorsionConfig,
             qchem=QChemConfig,
             output=OutputConfig,
+            partition=PartitionConfig,
             internal_coordinates=InternalCoordinatesConfig,
         )
         unknown = data.keys() - section_types.keys()
@@ -200,6 +213,14 @@ class InitialConditionConfig:
 
     def validate(self) -> None:
         """Check the paper model and numerical domains before dispatching jobs."""
+        # In particular, quoted YAML "false" is a truthy string in Python.
+        for section in fields(self):
+            settings = getattr(self, section.name)
+            for option in fields(settings):
+                if isinstance(option.default, bool) and not isinstance(
+                    getattr(settings, option.name), bool
+                ):
+                    raise ValueError(f"{section.name}.{option.name} requires a YAML boolean")
         if self.sampling.coordinate_system != "internal":
             raise ValueError("UM-RR uses sampling.coordinate_system: internal")
         if self.sampling.phase_space_method != "collective_anharmonic":
@@ -219,6 +240,7 @@ class InitialConditionConfig:
             "relaxed_torsion.num_states": self.relaxed_torsion.num_states,
             "internal_coordinates.map_max_iterations": self.internal_coordinates.map_max_iterations,
             "output.wavefunction_plot_states": self.output.wavefunction_plot_states,
+            "partition.symmetry_number": self.partition.symmetry_number,
         }
         for name, value in positive_counts.items():
             if not isinstance(value, int) or isinstance(value, bool) or value < 1:
@@ -263,6 +285,41 @@ class InitialConditionConfig:
             raise ValueError("The transverse scan energy must be finite and positive")
         if self.relaxed_torsion.enabled != self.relaxed_torsion.sample:
             raise ValueError("Set relaxed_torsion.enabled and relaxed_torsion.sample together")
+        rotor = self.relaxed_torsion
+        if rotor.zpe_correction not in ("none", "qchem", "file"):
+            raise ValueError("Set relaxed_torsion.zpe_correction to none, qchem or file")
+        if rotor.zpe_correction == "file":
+            if not isinstance(rotor.zpe_file, str) or not rotor.zpe_file.strip():
+                raise ValueError("Set zpe_file for the file correction")
+        elif rotor.zpe_file is not None:
+            raise ValueError("zpe_file requires zpe_correction: file")
+        if not rotor.enabled and (
+            rotor.zpe_correction != "none" or self.partition.symmetry_number != 1
+        ):
+            raise ValueError("A path ZPE or internal symmetry divisor requires a relaxed rotor")
+        if self.sampling.basin_weighting not in ("rotor", "partition"):
+            raise ValueError("Set sampling.basin_weighting to rotor or partition")
+        if self.sampling.basin_weighting == "partition" and self.sampling.temperature_kelvin <= 0:
+            raise ValueError("Partition-weighted proposals require positive temperature")
+        temperatures = self.partition.temperatures_kelvin
+        if not isinstance(temperatures, list) or any(
+            type(t) not in (float, int) or not isfinite(t) or t <= 0 for t in temperatures
+        ):
+            raise ValueError("partition.temperatures_kelvin must list positive finite temperatures")
+        groups = self.partition.equivalent_basins
+        if not isinstance(groups, list) or any(
+            not isinstance(group, list)
+            or len(group) < 2
+            or any(type(b) is not int or b < 1 for b in group)
+            for group in groups
+        ):
+            raise ValueError("equivalent_basins requires groups of positive one-based indices")
+        ids = [b for group in groups for b in group]
+        if len(set(ids)) != len(ids) or (ids and not rotor.enabled):
+            raise ValueError("Equivalent basin groups must be disjoint and require a rotor")
+        tol = self.partition.tail_tolerance
+        if type(tol) not in (float, int) or not 0 < tol < 1:
+            raise ValueError("partition.tail_tolerance must be between zero and one")
         indices = self.relaxed_torsion.atom_indices
         if indices and (
             len(indices) != 4
@@ -275,6 +332,14 @@ class InitialConditionConfig:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+    def check_zpe_file(self, base_dir):
+        """Validate an external profile before dispatching any electronic jobs."""
+        if self.relaxed_torsion.zpe_correction == "file":
+            from .zpe import ZPEProfile
+
+            return ZPEProfile.from_file(Path(base_dir) / self.relaxed_torsion.zpe_file)
+        return None
 
 
 def _merge_dataclass(cls: type, values: dict[str, Any]) -> Any:

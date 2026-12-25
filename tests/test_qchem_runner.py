@@ -158,3 +158,22 @@ class QChemRunnerTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_previous_output_is_never_certified_as_a_new_calculation(tmp_path):
+    import pytest
+
+    path = tmp_path / "point.in"
+    out = path.with_suffix(".out")
+    path.write_text("old input")
+    out.write_text("old results\nThank you very much for using Q-Chem\n")
+    write_qchem_provenance(path, out)
+    path.write_text("new input")
+    filelist = tmp_path / "jobs.txt"
+    filelist.write_text("point.in\n")
+    with pytest.raises(QChemJobError, match="no normal termination marker"):
+        run_qchem_filelist(
+            filelist, processes=1, command_template=f"{sys.executable} -c pass {{input}} {{output}}"
+        )
+    assert "old results" in out.read_text()
+    assert not qchem_output_matches_input(path, out)

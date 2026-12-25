@@ -127,6 +127,12 @@ def save_neutral_states(sampler):
                 images.append(name)
         np.savez_compressed(folder / f"minimum_{i + 1:03d}_states.npz", **arrays)
     if sampler.coordinates.has_rotor:
+        path = sampler.rotor_grid
+        label = (
+            "Electronic path potential"
+            if path.profile is None
+            else "Electronic potential + ZPE variation"
+        )
         x = sampler.rotor_s
         v = sampler.effective_rotor_potential
         e = sampler.rotor_energies
@@ -138,12 +144,17 @@ def save_neutral_states(sampler):
             energies=e,
             wavefunctions=psi,
             total_path_length=sampler.total_length,
-            rotor_transverse_free_energy_included=False,
+            rotor_transverse_free_energy_included=sampler.config.sampling.basin_weighting
+            == "partition",
+            angle_rad=path.phi,
+            electronic_potential=path.electronic,
+            zpe_correction_hartree=v - path.electronic,
+            subtracted_basin_offsets_hartree=path.offsets,
         )
         if sampler.config.output.write_relaxed_torsion_plots:
             fig, ax = plt.subplots(1, 2, figsize=(12, 4.5))
             zero = float(np.min(v))
-            ax[0].plot(x, (v - zero) * factor, "k-", label="Electronic path potential")
+            ax[0].plot(x, (v - zero) * factor, "k-", label=label)
             for n in range(min(len(e), sampler.config.output.wavefunction_plot_states)):
                 ax[0].plot(
                     x,
@@ -156,7 +167,7 @@ def save_neutral_states(sampler):
             for a in ax:
                 a.set_xlabel("Mass-weighted path length / a.u.")
                 a.legend(fontsize=7, ncol=2)
-            fig.suptitle("Single periodic rotor — electronic path potential")
+            fig.suptitle("Single periodic rotor — " + label)
             fig.tight_layout()
             name = "rotor_potential_and_wavefunctions.png"
             fig.savefig(folder / name, dpi=160)

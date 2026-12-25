@@ -13,8 +13,7 @@ from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
-from scipy.integrate import cumulative_trapezoid
-from scipy.interpolate import PchipInterpolator
+from scipy.special import softmax
 
 from .constants import (
     ANGSTROM_TO_BOHR,
@@ -50,6 +49,14 @@ from .rotor_states import solve_thermal_rotor_states
 from .schrodinger import solve_schrodinger_1d
 from .serialization import write_json
 from .state_boundaries import prepare_transverse_state_distributions
+from .vibrations import (
+    RotorGrid,
+    log_transverse_factors,
+    solve_weighted_rotor,
+    thermal_cut,
+    transverse_cuts,
+)
+from .zpe import load_profile
 
 
 class SharedPath:
@@ -227,6 +234,11 @@ class BasinPotential:
         owner = int(np.argmax(self.weights(angle)))
         return float(self.path_potential(angle)) + self.local_energy(owner, geometry)
 
+    @staticmethod
+    def _model_hashes(directory, count):
+        files = ["basin_model.json", *(f"minimum_{i:03d}.npz" for i in range(count))]
+        return {name: file_sha256(directory / name) for name in files}
+
     def save(self, directory):
         directory = Path(directory)
         directory.mkdir(parents=True, exist_ok=True)
@@ -257,12 +269,20 @@ class BasinPotential:
                 interpolation=self.interpolation,
             ),
         )
+        # A sidecar binds the separate cuts to this geometry definition while
+        # keeping the original schema readable by the paper release.
+        write_json(directory / "basin_files.json", self._model_hashes(directory, len(self.models)))
 
     @classmethod
     def load(cls, directory):
         """Restore the path, minimum curves and exact coordinate definitions."""
         directory = Path(directory)
         record = json.loads((directory / "basin_model.json").read_text())
+        manifest = directory / "basin_files.json"
+        if manifest.exists() and json.loads(manifest.read_text()) != cls._model_hashes(
+            directory, len(record["local_coordinates"])
+        ):
+            raise ValueError("The saved model and its minimum curves do not match basin_files.json")
         path = InternalCoordinateMap.from_dict(record.pop("path_coordinates"))
         locals_ = [InternalCoordinateMap.from_dict(c) for c in record.pop("local_coordinates")]
         models = [
@@ -445,27 +465,29 @@ class BasinSampler(InternalSampler):
         potential and the mass-weighted path length.
         """
         self.kT = BOLTZMANN_EV_PER_K / HARTREE_TO_EV * self.config.sampling.temperature_kelvin
+        from .partition import write_partition
+
+        weighted = self.config.sampling.basin_weighting == "partition"
+        solver = self.config.schrodinger
+        tol = np.expm1(
+            np.log1p(self.config.partition.tail_tolerance) / (self.coordinates.n_modes + 1)
+        )
         self.priors = []
-        for i, (c, model) in enumerate(zip(self.local_coordinates, self.potential.models)):
-            phi = model.angles[0]
-            b = next(
-                k
-                for k, r in enumerate(self.potential.basins)
-                if r["unique_index"] == i and r["permutation"] == list(range(len(c.symbols)))
-            )
-            chart = self.potential.charts[b]
-            x = chart.geometry(phi, np.zeros(c.n_modes))
-            masses = np.diag(chart.mass_metric(x))[int(c.has_rotor) :]
+        for i in range(len(self.local_coordinates)):
             local = []
-            for m, mass in enumerate(masses):
-                v = model.one_mode(phi, m)
-                eps, psi, grid = solve_schrodinger_1d(
-                    v,
-                    model.grids[m],
-                    mass,
-                    grid_points=self.config.schrodinger.grid_points,
-                    num_states=self.config.schrodinger.num_states,
-                )
+            for m, (v, extent, mass) in enumerate(transverse_cuts(self.potential, i)):
+                if weighted:
+                    eps, psi, grid, _, _ = thermal_cut(
+                        v, extent, mass, solver.grid_points, solver.num_states, self.kT, tol
+                    )
+                else:
+                    eps, psi, grid = solve_schrodinger_1d(
+                        v,
+                        extent,
+                        mass,
+                        grid_points=solver.grid_points,
+                        num_states=solver.num_states,
+                    )
                 limit = min(v(grid[0]), v(grid[-1]))
                 n, states, boundary = prepare_transverse_state_distributions(
                     eps,
@@ -490,59 +512,66 @@ class BasinSampler(InternalSampler):
                     )
                 )
             self.priors.append(local)
-        c = self.coordinates
-        if c.has_rotor:
-            angular_grid = np.linspace(0, TWOPI, 721)
-            mass = [
-                c.mass_metric(self.potential.shared_path.at(float(phi))[0])[0, 0]
-                for phi in angular_grid
-            ]
-            self.ds_dphi = PchipInterpolator(angular_grid, np.sqrt(mass))
-            s = np.r_[0.0, cumulative_trapezoid(np.sqrt(mass), angular_grid)]
-            self.total_length = float(s[-1])
-            self.s_to_phi = PchipInterpolator(s, angular_grid)
-            self.rotor_s = np.linspace(
-                0,
-                self.total_length,
-                self.config.schrodinger.grid_points,
-                endpoint=False,
-            )
-            angles = self.s_to_phi(self.rotor_s)
-            # Use the same electronic energy reference as geometry acceptance.
-            # Transverse levels enter the sampled budget once, below; they do
-            # not alter this rotor Hamiltonian or create basin-boundary shifts.
-            self.effective_rotor_potential = np.array(
-                [self.potential.reference_path_energy(a) for a in angles]
-            )
-            (
-                self.rotor_energies,
-                self.rotor_wavefunctions,
-                self.rotor_state_convergence,
-            ) = solve_thermal_rotor_states(
-                self.effective_rotor_potential,
-                self.total_length,
-                num_states=self.config.relaxed_torsion.num_states,
-                temperature_kelvin=self.config.sampling.temperature_kelvin,
-                population_tail_tolerance=self.config.relaxed_torsion.population_tail_tolerance,
+        profile = load_profile(
+            self.potential, self.config, getattr(self.generator, "base_dir", ".")
+        )
+        if self.config.relaxed_torsion.zpe_correction == "qchem":
+            self.scan_counts["path_hessians"] = len(self.potential.path_angles)
+            self.scan_count += self.scan_counts["path_hessians"]
+        path = self.rotor_grid = RotorGrid(self.potential, solver.grid_points, profile)
+        if self.config.partition.temperatures_kelvin:
+            write_partition(self.output_dir, self.potential, self.config, grid=path)
+
+        self.total_length = path.length
+        if self.coordinates.has_rotor:
+            self.ds_dphi, self.s_to_phi = path.ds_dphi, path.s_to_phi
+            self.rotor_s = path.s
+            self.effective_rotor_potential = path.effective
+            rotor = self.config.relaxed_torsion
+            temperature = self.config.sampling.temperature_kelvin
+            if weighted:
+                levels = [[a["energies"] for a in modes] for modes in self.priors]
+                factors = log_transverse_factors(
+                    self.potential.basins,
+                    levels,
+                    path.offsets,
+                    self.kT,
+                    self.config.partition.equivalent_basins,
+                )
+                e, psi, _, info = solve_weighted_rotor(
+                    path, rotor.num_states, [temperature], [factors], tol
+                )
+                # Reweight the within-state position distribution as well as
+                # the state probability. The two changes must be made together.
+                log_f, self.rotor_cdfs = path.quadrature.weighted_cdfs(psi, factors)
+                self.rotor_cdf_grid = path.quadrature.edges
+                self.rotor_probabilities = softmax(-e / self.kT + log_f)
+            else:
+                e, psi, info = solve_thermal_rotor_states(
+                    path.effective,
+                    path.length,
+                    num_states=rotor.num_states,
+                    temperature_kelvin=temperature,
+                    population_tail_tolerance=rotor.population_tail_tolerance,
+                )
+                self.rotor_probabilities = self._boltzmann(e)
+                self.rotor_cdf_grid = np.r_[path.s, path.length]
+                self.rotor_cdfs = np.array(
+                    [cdf_from_density(self.rotor_cdf_grid, np.r_[p * p, p[0] ** 2]) for p in psi]
+                )
+            self.rotor_energies, self.rotor_wavefunctions, self.rotor_state_convergence = (
+                e,
+                psi,
+                info,
             )
             self.log(
-                f"Rotor states: retained {len(self.rotor_energies)}; omitted population "
-                f"bound {self.rotor_state_convergence['omitted_population_upper_bound']:.3%}"
+                f"Rotor states: retained {len(e)}; bare omitted population "
+                f"bound {info['omitted_population_upper_bound']:.3%}"
             )
-            self.rotor_momenta = periodic_path_momentum_distributions(
-                self.rotor_wavefunctions, self.total_length
-            )
-            self.rotor_cdf_grid = np.r_[self.rotor_s, self.total_length]
-            self.rotor_cdfs = np.array(
-                [
-                    cdf_from_density(self.rotor_cdf_grid, np.r_[p * p, p[0] ** 2])
-                    for p in self.rotor_wavefunctions
-                ]
-            )
+            self.rotor_momenta = periodic_path_momentum_distributions(psi, path.length)
         else:
-            self.total_length = 0.0
             self.rotor_energies = np.array([0.0])
-        self.rotor_probabilities = self._boltzmann(self.rotor_energies)
+            self.rotor_probabilities = np.array([1.0])
         from .neutral_plots import save_neutral_states
 
         save_neutral_states(self)
@@ -573,7 +602,12 @@ class BasinSampler(InternalSampler):
                     rotor_p = self.rotor_momenta[state].sample(self.rng) * float(self.ds_dphi(phi))
                 else:
                     phi, rotor_p = 0.0, 0.0
-                basin = int(self.rng.choice(len(pot.basins), p=pot.weights(phi)))
+                # The weighted CDF already integrated the electronic intervals.
+                # Use the same interval for the local levels and energy offset.
+                if self.config.sampling.basin_weighting == "partition":
+                    basin = int(np.argmax(pot._partition_weights(phi)))
+                else:
+                    basin = int(self.rng.choice(len(pot.basins), p=pot.weights(phi)))
                 unique = pot.basins[basin]["unique_index"]
                 chart = pot.charts[basin]
                 local = self.priors[unique]
@@ -592,7 +626,9 @@ class BasinSampler(InternalSampler):
                 # The rotor and transverse eigenenergies use the same energy
                 # zero as the model potential. Include each selected level once.
                 target = float(
-                    self.rotor_energies[state] + sum(a["energies"][n] for a, n in zip(local, ns))
+                    self.rotor_energies[state]
+                    - self.rotor_grid.offsets[basin]
+                    + sum(a["energies"][n] for a, n in zip(local, ns))
                 )
                 try:
                     x = chart.geometry(phi, q)
@@ -684,10 +720,18 @@ class BasinSampler(InternalSampler):
             coordinate_system="basin_internal",
             quantum_numbers_definition="Local proposal states of the recorded unique minimum; labels in different minima are not identified",
         )
+        weighted = self.config.sampling.basin_weighting == "partition"
+        corrected = self.rotor_grid.profile is not None
+        budget = (
+            "Effective rotor level + local transverse levels - local ZPE offset"
+            if corrected
+            else "Electronic-path rotor energy + selected transverse levels of the chosen minimum"
+        )
         data["energy_schema"].update(
             Vvib_relative="Rotor potential plus independent transverse curves in the selected basin",
-            Evib_selected="Electronic-path rotor energy plus selected transverse levels; not a coupled molecular eigenenergy",
-            rotor_transverse_free_energy_included=False,
+            Evib_selected=budget,
+            zpe_correction=self.config.relaxed_torsion.zpe_correction,
+            rotor_transverse_free_energy_included=weighted,
         )
         write_json(self.output_dir / self.config.output.initial_conditions_json, data)
         write_json(
@@ -705,9 +749,11 @@ class BasinSampler(InternalSampler):
                     ),
                     boundaries=self.settings.basin_interpolation,
                     quantum=("Independent 1D minimum states; hard angular basin limits"),
-                    rotor="1D path Hamiltonian uses only the electronic model potential evaluated on the reference path",
-                    rotor_transverse_free_energy_included=False,
-                    energy_budget="Electronic-path rotor energy + selected transverse levels of the chosen minimum",
+                    rotor="Electronic potential + transverse ZPE variation"
+                    if corrected
+                    else "Electronic path potential",
+                    rotor_transverse_free_energy_included=weighted,
+                    energy_budget=budget,
                     momenta="Local canonical Fourier proposals, full chart Jacobian, then one scalar energy scaling",
                     rejection="Whole proposal redrawn; accepted state populations and momentum distributions can differ from proposals",
                     symmetry="Equivalent minima reuse complete local energy functions, including path references and angular supports, by atom permutation; distinct minima retain separate modes and splines",
@@ -722,6 +768,9 @@ class BasinSampler(InternalSampler):
                 implementation_sha256={
                     name: file_sha256(Path(__file__).with_name(name))
                     for name in [
+                        "vibrations.py",
+                        "zpe.py",
+                        "partition.py",
                         "basin_sampler.py",
                         "internal_coordinates.py",
                         "internal_sampler.py",
@@ -740,7 +789,9 @@ class BasinSampler(InternalSampler):
             dict(
                 minimum_energies_hartree=[[a["energies"] for a in local] for local in self.priors],
                 rotor_energies_hartree=self.rotor_energies,
-                rotor_transverse_free_energy_included=False,
+                rotor_transverse_free_energy_included=weighted,
+                **self.rotor_grid.metadata(),
+                rotor_state_probabilities=self.rotor_probabilities,
                 rotor_path_length=self.total_length,
                 effective_rotor_potential_hartree=getattr(self, "effective_rotor_potential", None),
                 rotor_path_grid=getattr(self, "rotor_s", None),
