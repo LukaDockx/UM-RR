@@ -1,4 +1,3 @@
 include LICENSE README.rst
-recursive-include docs *.rst
-recursive-include examples/MeOOH *.yaml *.xyz *.py *.rst
-recursive-include tests *.py *.json
+include examples/MeOOH/config.yaml examples/MeOOH/run.py examples/MeOOH/README.rst
+recursive-include tests *.py

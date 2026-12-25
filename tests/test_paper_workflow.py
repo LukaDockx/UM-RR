@@ -1,6 +1,7 @@
 """Test the complete scan, quantum-state and ensemble workflow analytically."""
 
 import json
+import runpy
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -12,7 +13,6 @@ from UMRR.cli import main
 from UMRR.config import InitialConditionConfig
 from UMRR.constants import ANGSTROM_TO_BOHR, ELECTRON_MASS_TO_AMU
 from UMRR.internal_sampler import InternalSampler
-from UMRR.reference import prepare_reference
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -42,18 +42,22 @@ def test_invalid_input_is_rejected_before_calculations(section, values):
 def test_reference_preparation_writes_only_an_optimization_input(tmp_path, monkeypatch):
     import UMRR.reference as reference
 
-    cfg = InitialConditionConfig.from_yaml(ROOT / "examples/MeOOH/config.yaml")
+    example = ROOT / "examples/MeOOH"
+    config = tmp_path / "config.yaml"
+    config.write_text((example / "config.yaml").read_text())
     monkeypatch.setattr(
         reference,
         "run_qchem_filelist",
         lambda *args, **kwargs: pytest.fail("Unexpected electronic job"),
     )
-    path = prepare_reference(cfg, tmp_path, ROOT / "examples/MeOOH/seed.xyz", prepare_only=True)
+    run = runpy.run_path(str(example / "run.py"))["main"]
+    assert run(["--config", str(config), "--prepare-only"]) == 0
+    path = tmp_path / "opt.in"
     text = path.read_text()
     assert "jobtype opt" in text.lower()
     assert "METHOD RIMP2" in text
     assert "AUX_BASIS RIMP2-aug-cc-pVDZ" in text
-    assert [p.name for p in tmp_path.iterdir()] == ["opt.in"]
+    assert {p.name for p in tmp_path.iterdir()} == {"opt.in", "config.yaml"}
 
 
 def test_full_harmonic_water_workflow_retains_energy_and_rigid_body_constraints(

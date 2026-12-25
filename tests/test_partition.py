@@ -1,11 +1,11 @@
 """Closed-form limits, explicit finite traces and a saved-model replay."""
 
 import json
-from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from rotor_cases import rotor_case
 from scipy.linalg import eigvalsh_tridiagonal
 from scipy.special import logsumexp
 
@@ -196,9 +196,7 @@ def test_rotor_free_limit_and_offline_cli(tmp_path, monkeypatch):
 
 
 def _test_model():
-    # Real internal-coordinate definition with analytic transverse potentials.
-    case = json.loads((Path(__file__).parent / "data/internal_coordinate_cases.json").read_text())
-    c = DirectInternalCoordinateMap(**case["methanol_rotor_projected"])
+    c = DirectInternalCoordinateMap(**rotor_case("methanol"))
     grid = np.linspace(-80, 80, 17)
     records = [
         dict(

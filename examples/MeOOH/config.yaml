@@ -1,5 +1,5 @@
 # MeOOH settings used for the UM-RR model in the paper.
-# Atom order in seed.xyz: C O O H H H H.
+# Atom order: C O O H H H H.
 paths:
   freq_output: freq.out
   scan_dir: qchem_scan

@@ -1,36 +1,19 @@
 """Geometry, kinetic-energy and minimum-specific contracts for direct maps."""
 
-import json
-from pathlib import Path
-
 import numpy as np
 import pytest
+from rotor_cases import rotor_case
 
 from UMRR.basin_sampler import SharedPath
 from UMRR.direct_coordinates import DirectBasinChart, DirectInternalCoordinateMap
 from UMRR.internal_coordinates import periodic_delta
 
-DATA = Path(__file__).parent / "data"
+
+def case(name, minimum=0):
+    return DirectInternalCoordinateMap(**rotor_case(name, minimum))
 
 
-def case(name):
-    return DirectInternalCoordinateMap(
-        **json.loads((DATA / "internal_coordinate_cases.json").read_text())[name]
-    )
-
-
-def convert(record):
-    return DirectInternalCoordinateMap(
-        record["symbols"],
-        record["masses_electron"],
-        record["reference_bohr"],
-        record["hessian_mass_weighted"],
-        rotor_indices=record["rotor_indices_zero_based"],
-        path_geometries_bohr=record["path_geometries_bohr"],
-    )
-
-
-@pytest.mark.parametrize("name", ["methanol_rotor_projected", "hydrazine", "CH2ClCHFCl/Rotor"])
+@pytest.mark.parametrize("name", ["methanol", "hydrazine", "CH2ClCHFCl"])
 def test_direct_roundtrip_across_rotor(name):
     c = case(name)
     rng = np.random.default_rng(43)
@@ -44,7 +27,7 @@ def test_direct_roundtrip_across_rotor(name):
 
 
 def test_direct_jacobian_and_cartesian_momentum():
-    c = case("methanol_rotor_projected")
+    c = case("methanol")
     charts = [c, DirectBasinChart(c, SharedPath(c), [0, 1, 4, 2, 3, 5])]
     rng = np.random.default_rng(51)
     for chart in charts:
@@ -71,7 +54,7 @@ def test_direct_jacobian_and_cartesian_momentum():
 
 
 def test_harmonic_tangents_and_mass_are_preserved():
-    c = case("methanol_rotor_projected")
+    c = case("methanol")
     tangent = c.normal_modes_mass_weighted.T / c.sqrt_masses[:, None]
     np.testing.assert_allclose(
         c.jacobian(c.reference)[1:] @ tangent, np.eye(c.n_modes), atol=2.0e-7
@@ -84,18 +67,16 @@ def test_harmonic_tangents_and_mass_are_preserved():
 
 
 def test_three_distinct_minima_remain_distinct():
-    d = json.loads((DATA / "inequivalent_basin_cases.json").read_text())
-    path = SharedPath(convert(d["path"]))
-    locals_ = [convert(c) for c in d["local_coordinates"]]
+    path = SharedPath(case("CH2ClCHFCl"))
+    locals_ = [case("CH2ClCHFCl", i) for i in range(3)]
     assert len(locals_) == 3
     assert not np.allclose(locals_[0].frequencies_hartree, locals_[1].frequencies_hartree)
     assert not np.allclose(locals_[0].coefficients, locals_[1].coefficients)
-    for b in d["basins"]:
-        c = locals_[b["unique_index"]]
-        chart = DirectBasinChart(c, path, b["permutation"])
+    for c in locals_:
+        chart = DirectBasinChart(c, path, list(range(len(c.symbols))))
         for delta in [-0.5, 0.0, 0.5]:
             q = np.linspace(-2, 3, c.n_modes)
-            x = chart.geometry(b["minimum_angle"] + delta, q)
+            x = chart.geometry(c.rotor.value(c.reference) + delta, q)
             np.testing.assert_allclose(chart.coordinates(x)[1], q, atol=3.0e-10)
         tangent = c.normal_modes_mass_weighted.T / c.sqrt_masses[:, None]
         np.testing.assert_allclose(
@@ -104,7 +85,7 @@ def test_three_distinct_minima_remain_distinct():
 
 
 def test_direct_serialization_and_explicit_local_dihedral_limit():
-    c = case("methanol_rotor_projected")
+    c = case("methanol")
     restored = DirectInternalCoordinateMap.from_dict(c.to_dict())
     q = np.linspace(-10, 10, c.n_modes)
     np.testing.assert_allclose(restored.geometry(2.1, q), c.geometry(2.1, q), atol=1.0e-13)
@@ -133,7 +114,7 @@ def test_nonrotor_water_uses_direct_geometry():
 
 
 def test_invalid_equivalent_atom_permutations_are_rejected():
-    c = case("methanol_rotor_projected")
+    c = case("methanol")
     with pytest.raises(ValueError, match="permutation"):
         DirectBasinChart(c, SharedPath(c), [0] * 6)
     with pytest.raises(ValueError, match="permutation"):
@@ -146,7 +127,7 @@ def test_complete_methanol_energy_relabeling_and_saved_potential(tmp_path):
     from UMRR.basin_sampler import BasinPotential
     from UMRR.internal_sampler import InternalPotential
 
-    c = case("methanol_rotor_projected")
+    c = case("methanol")
     group = [[0, 1, 2, 3, 4, 5], [0, 1, 4, 2, 3, 5], [0, 1, 3, 4, 2, 5]]
     grid = np.tile(np.linspace(-3000, 3000, 101), (c.n_modes, 1))
     cuts = (
@@ -190,7 +171,7 @@ def test_complete_methanol_energy_relabeling_and_saved_potential(tmp_path):
 
 
 def test_direct_basin_restores_exact_saved_definition():
-    c = case("methanol_rotor_projected")
+    c = case("methanol")
     chart = DirectBasinChart(c, SharedPath(c), [0, 1, 4, 2, 3, 5])
     record = chart.to_dict()
     restored = DirectBasinChart.from_dict(record)
@@ -207,9 +188,7 @@ def test_direct_basin_restores_exact_saved_definition():
 def test_rebuilding_after_passive_hydrogen_relabeling_preserves_scan_paths():
     from scipy.optimize import linear_sum_assignment
 
-    record = json.loads((DATA / "internal_coordinate_cases.json").read_text())[
-        "methanol_rotor_projected"
-    ]
+    record = rotor_case("methanol")
     p = np.array([0, 1, 4, 2, 3, 5])
     inverse = np.argsort(p)
     cartesian = (3 * p[:, None] + np.arange(3)).ravel()
@@ -301,7 +280,7 @@ def test_finite_terminal_fragment_rotation_keeps_bonds_and_hydrogen_separations(
 def test_invalid_primitive_values_are_rejected_without_folding():
     from UMRR.internal_coordinates import CoordinateDomainError
 
-    c = case("methanol_rotor_projected")
+    c = case("methanol")
     base = c.primitives.calculate(c.reference)
     for k, (kind, _) in enumerate(c.primitives.definitions):
         if kind not in {"length", "bend"}:
